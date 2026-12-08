@@ -167,3 +167,7 @@ IN ACCEPT -source 10.8.0.0/24 -p tcp -dport 22
 - **Modo `detect`:** las detecciones van solo al audit log. fail2ban actúa únicamente con bloqueos reales, en modo `block`.
 - **Synology:** los uploads chunked de más de 13 MB sin `Content-Length` pueden fallar en modo `block`.
 - **`waf-crs-update`:** valida que las reglas carguen. Un regex inválido dentro de una regla no siempre lo detecta libmodsecurity al cargar.
+
+## Licencia
+
+Apache License 2.0. Ver [LICENSE](LICENSE).
