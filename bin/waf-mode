@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Cambia un sitio entre detect y block.  Uso: waf-mode <dominio> <detect|block>
+set -euo pipefail
+[ "$EUID" -eq 0 ] || { echo "ejecuta como root" >&2; exit 1; }
+[ $# -eq 2 ] && [[ "$2" =~ ^(detect|block)$ ]] || { echo "Uso: waf-mode <dominio> <detect|block>"; exit 1; }
+F="/etc/nginx/sites-available/$1.conf"
+[ -f "$F" ] || { echo "No existe $F" >&2; exit 1; }
+cp -a "$F" "$F.bak"
+sed -i -E "s#snippets/waf-mode-(detect|block)\.conf#snippets/waf-mode-$2.conf#; s#modo=(detect|block)#modo=$2#" "$F"
+if nginx -t 2>/dev/null; then
+  systemctl reload nginx; rm -f "$F.bak"
+  command -v etckeeper >/dev/null && etckeeper commit "waf-mode $1 $2" >/dev/null || true
+  echo "OK: $1 en modo $2"
+else
+  mv "$F.bak" "$F"; nginx -t; exit 1
+fi

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Reglas CRS que más disparan, por URI (para decidir exclusiones).
+# Lee el audit log de ModSecurity (formato Serial/Native o JSON).
+# Uso: waf-top-rules [dominio] [n_lineas]
+#      WAF_AUDIT_LOG=/ruta/audit.log waf-top-rules ...
+set -euo pipefail
+HOST="${1:-}"; N="${2:-25}"
+CONF=/etc/nginx/modsec/modsecurity.conf
+AUDIT="${WAF_AUDIT_LOG:-$(awk '$1=="SecAuditLog"{print $2}' "$CONF" 2>/dev/null | tail -1)}"
+AUDIT="${AUDIT:-/var/log/nginx/modsec_audit.log}"
+[ -e "$AUDIT" ] || { echo "No existe $AUDIT (define WAF_AUDIT_LOG)" >&2; exit 1; }
+
+# Reglas de puntaje/correlación: no aportan para excluir
+SKIP='^(949110|959100|980130|980140|980170|980145|949111|959101)$'
+
+if head -c1 "$AUDIT" | grep -q '{'; then
+  command -v jq >/dev/null || { echo "Instala jq para el formato JSON" >&2; exit 1; }
+  zcat -f "$AUDIT"* | jq -r --arg h "$HOST" '
+    .transaction as $t
+    | ($t.request.headers.Host // $t.request.headers.host // "") as $host
+    | select($h == "" or $host == $h)
+    | $t.messages[]? | [.details.ruleId, ($t.request.uri | split("?")[0]), .message] | @tsv' 2>/dev/null
+else
+  zcat -f "$AUDIT"* | awk -v want="$HOST" '
+    function ext(s, k,   p, r) { p = index(s, "[" k " \""); if (!p) return ""; r = substr(s, p + length(k) + 3); return substr(r, 1, index(r, "\"]") - 1) }
+    /^---[A-Za-z0-9]+---[A-Z]--$/ {
+      sec = substr($0, length($0) - 2, 1)
+      if (sec == "A") { host = ""; n = 0 }
+      if (sec == "Z") { if (want == "" || host == want) for (i = 1; i <= n; i++) print out[i]; n = 0 }
+      next
+    }
+    sec == "B" && tolower($1) == "host:" { host = $2; sub(/\r$/, "", host) }
+    sec == "H" && /ModSecurity: (Warning|Access denied)/ {
+      u = ext($0, "uri"); sub(/\?.*/, "", u)
+      out[++n] = ext($0, "id") "\t" u "\t" ext($0, "msg")
+    }'
+fi | awk -F'\t' -v skip="$SKIP" '$1 != "" && $1 !~ skip' \
+   | sort | uniq -c | sort -rn | head -n "$N" \
+   | awk -F'\t' 'BEGIN{printf "%7s %-8s %-40s %s\n","VECES","REGLA","URI","MENSAJE"} {split($1,a," "); printf "%7s %-8s %-40s %s\n", a[1], a[2], substr($2,1,40), $3}'

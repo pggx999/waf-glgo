@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Crea un sitio protegido por el WAF.
+# Uso: waf-newsite <laravel|synology|generic> <dominio> <upstream> [opciones]
+#   --mode detect|block        (default: detect)
+#   --session-cookie NOMBRE    (laravel; default: laravel_session = Str::slug(APP_NAME)_session)
+#   --burst N                  (ráfaga permitida sobre 20 r/s por IP)
+# Ej: waf-newsite laravel app.example.com http://10.10.10.20:80 --session-cookie miapp_session
+#     waf-newsite synology photos.example.com https://192.168.1.60:5443
+set -euo pipefail
+
+TPL=/etc/nginx/waf/templates/site.conf.tpl
+AVAIL=/etc/nginx/sites-available
+ENABLED=/etc/nginx/sites-enabled
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+[ "$EUID" -eq 0 ] || die "ejecuta como root"
+[ $# -ge 3 ] || { sed -n '2,9p' "$0"; exit 1; }
+
+PROFILE="$1"; DOMAIN="$2"; UPSTREAM="${3%/}"; shift 3
+MODE=detect; SESSION_COOKIE=laravel_session; BURST=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode) MODE="$2"; shift 2 ;;
+    --session-cookie) SESSION_COOKIE="$2"; shift 2 ;;
+    --burst) BURST="$2"; shift 2 ;;
+    *) die "opción desconocida: $1" ;;
+  esac
+done
+
+[[ "$MODE" =~ ^(detect|block)$ ]] || die "--mode debe ser detect o block"
+[[ "$DOMAIN" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]] || die "dominio inválido: $DOMAIN"
+[[ "$UPSTREAM" =~ ^https?://[^/]+$ ]] || die "upstream debe ser http(s)://IP:PUERTO sin ruta"
+[[ "$SESSION_COOKIE" =~ ^[A-Za-z0-9_-]+$ ]] || die "nombre de cookie inválido"
+[[ "$UPSTREAM" =~ ^https?://[0-9.]+(:[0-9]+)?$ || "$UPSTREAM" =~ ^https?://\[ ]] || \
+  echo "AVISO: upstream con hostname requiere 'resolver' en Nginx (proxy_pass usa variable). Usa IP."
+[ -f "$TPL" ] || die "no existe $TPL (¿corriste 03-overlay.sh?)"
+
+case "$PROFILE" in
+  laravel)
+    INCLUDES="    include snippets/waf-laravel.conf;
+    modsecurity_rules 'SecAction \"id:10011,phase:1,pass,nolog,t:none,ctl:ruleRemoveTargetByTag=OWASP_CRS;REQUEST_COOKIES:${SESSION_COOKIE}\"';"
+    LIMITS="    client_max_body_size 32m;
+    proxy_read_timeout    120s;
+    proxy_send_timeout    120s;"
+    BURST="${BURST:-60}" ;;
+  synology)
+    INCLUDES="    include snippets/waf-synology.conf;"
+    LIMITS="    # tamaños y timeouts definidos en snippets/waf-synology.conf"
+    BURST="${BURST:-200}" ;;
+  generic)
+    INCLUDES=""
+    LIMITS="    client_max_body_size 16m;
+    proxy_read_timeout    120s;
+    proxy_send_timeout    120s;"
+    BURST="${BURST:-60}" ;;
+  *) die "perfil desconocido: $PROFILE (laravel|synology|generic)" ;;
+esac
+[[ "$BURST" =~ ^[0-9]+$ ]] || die "--burst debe ser numérico"
+
+OUT="$AVAIL/$DOMAIN.conf"
+[ -e "$OUT" ] && die "$OUT ya existe (bórralo o edítalo a mano)"
+
+c="$(<"$TPL")"
+c="${c//\{\{PROFILE\}\}/$PROFILE}"
+c="${c//\{\{MODE\}\}/$MODE}"
+c="${c//\{\{DATE\}\}/$(date +%F)}"
+c="${c//\{\{DOMAIN\}\}/$DOMAIN}"
+c="${c//\{\{UPSTREAM\}\}/$UPSTREAM}"
+c="${c//\{\{BURST\}\}/$BURST}"
+c="${c//\{\{PROFILE_INCLUDES\}\}/$INCLUDES}"
+c="${c//\{\{LIMITS\}\}/$LIMITS}"
+printf '%s\n' "$c" > "$OUT"
+ln -s "$OUT" "$ENABLED/$DOMAIN.conf"
+
+if nginx -t 2>/tmp/waf-newsite.err; then
+  systemctl reload nginx
+  command -v etckeeper >/dev/null && etckeeper commit "waf-newsite $PROFILE $DOMAIN" >/dev/null || true
+  echo "OK: $DOMAIN -> $UPSTREAM ($PROFILE, $MODE)"
+else
+  rm -f "$ENABLED/$DOMAIN.conf" "$OUT"
+  cat /tmp/waf-newsite.err >&2
+  die "nginx -t falló; sitio revertido"
+fi

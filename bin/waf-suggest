@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""
+waf-suggest: propone exclusiones de CRS a partir del audit log de ModSecurity.
+
+Agrupa por sitio + ruta + regla + variable, descarta tráfico con pinta de ataque
+y escribe directivas `modsecurity_rules` listas para pegar en el .conf del sitio.
+NO aplica nada: es una propuesta para revisar.
+
+Uso:
+  waf-suggest [dominio] [--min-ips N] [--log RUTA] [--all]
+    dominio     solo ese sitio (default: todos)
+    --min-ips   IPs distintas para considerar confiable (default 2; LAN/VPN cuenta siempre)
+    --all       muestra también las de confianza baja (comentadas)
+Formatos de audit log soportados: Serial/Native y JSON.
+"""
+import argparse, glob, gzip, ipaddress, json, os, re, sys
+from collections import defaultdict
+
+MODSEC_CONF = "/etc/nginx/modsec/modsecurity.conf"
+GEO_CONF = "/etc/nginx/conf.d/01-waf-base.conf"
+SITES = "/etc/nginx/sites-available"
+
+SKIP_RULES = {"949110", "949111", "959100", "959101", "980130", "980140", "980145", "980170", "980099"}
+ATTACK_TAGS = {"attack-sqli", "attack-xss", "attack-rce", "attack-lfi", "attack-rfi",
+               "attack-injection-php", "attack-injection-java", "attack-fixation", "attack-ssrf"}
+RE_BOUND = re.compile(r"^---([A-Za-z0-9]+)---([A-Z])--$")
+RE_VAR = re.compile(r"against variable `([^']*)' \(Value: `(.*?)' \)")
+RE_FIELD = lambda k: re.compile(r'\[' + k + r' "([^"]*)"\]')
+RE_ID, RE_MSG, RE_TAG, RE_DATA = RE_FIELD("id"), RE_FIELD("msg"), RE_FIELD("tag"), RE_FIELD("data")
+# libinjection (941100, 942100...) no trae "against variable": la variable viene en [data "... found within ARGS:x: valor"]
+RE_WITHIN = re.compile(r"found within ([A-Z_]+(?::[^ ]+?)?): (.*)$")
+RE_NUM = re.compile(r"^[0-9]+$")
+RE_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+RE_HEX = re.compile(r"^[0-9a-fA-F]{24,}$")
+
+
+def audit_path():
+    try:
+        for line in open(MODSEC_CONF):
+            p = line.split()
+            if len(p) == 2 and p[0] == "SecAuditLog":
+                path = p[1]
+        return path
+    except Exception:
+        return "/var/log/nginx/modsec_audit.log"
+
+
+def internal_nets():
+    nets = []
+    try:
+        inside = False
+        for line in open(GEO_CONF):
+            if "geo $waf_internal" in line:
+                inside = True
+                continue
+            if inside:
+                if "}" in line:
+                    break
+                tok = line.split()
+                if len(tok) >= 2 and tok[0] != "default":
+                    try:
+                        nets.append(ipaddress.ip_network(tok[0], strict=False))
+                    except ValueError:
+                        pass
+    except FileNotFoundError:
+        pass
+    return nets
+
+
+def open_any(path):
+    return gzip.open(path, "rt", errors="replace") if path.endswith(".gz") else open(path, errors="replace")
+
+
+def tx_native(fh):
+    """Transacciones del formato Serial/Native."""
+    tx, sec = None, None
+    for raw in fh:
+        line = raw.rstrip("\n")
+        m = RE_BOUND.match(line)
+        if m:
+            sec = m.group(2)
+            if sec == "A":
+                tx = {"ip": "", "host": "", "uri": "", "status": "", "msgs": []}
+            elif sec == "Z" and tx is not None:
+                yield tx
+                tx = None
+            continue
+        if tx is None:
+            continue
+        if sec == "A" and line.startswith("["):
+            parts = line.split("] ", 1)[-1].split()
+            if len(parts) >= 2:
+                tx["ip"] = parts[1]
+        elif sec == "B":
+            if not tx["uri"] and " HTTP/" in line:
+                p = line.split()
+                if len(p) >= 2:
+                    tx["uri"] = p[1]
+            elif line.lower().startswith("host:"):
+                tx["host"] = line.split(":", 1)[1].strip().split(":")[0]
+        elif sec == "F" and not tx["status"] and line.startswith("HTTP/"):
+            p = line.split()
+            tx["status"] = p[1] if len(p) > 1 else ""
+        elif sec == "H" and "ModSecurity: " in line:
+            tx["msgs"].append(line)
+
+
+def tx_json(fh):
+    for line in fh:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            t = json.loads(line)["transaction"]
+        except Exception:
+            continue
+        req, hdr = t.get("request", {}), t.get("request", {}).get("headers", {})
+        host = (hdr.get("Host") or hdr.get("host") or "").split(":")[0]
+        msgs = []
+        for m in t.get("messages", []):
+            d = m.get("details", {})
+            tags = "".join(f' [tag "{x}"]' for x in d.get("tags", []))
+            data = str(d.get("data", "")).replace('"', "'")
+            msgs.append(f'{d.get("match", "")} [id "{d.get("ruleId", "")}"] [msg "{m.get("message", "")}"] [data "{data}"]{tags}')
+        yield {"ip": t.get("client_ip", ""), "host": host, "uri": req.get("uri", ""),
+               "status": str(t.get("response", {}).get("http_code", "")), "msgs": msgs}
+
+
+def rx_escape(seg):
+    """Escapa sin backslashes (pasan por Nginx y por el parser de ModSecurity): '.' -> '[.]'."""
+    return "".join("[" + c + "]" if c in ".+*?()|{}$" else c for c in seg)
+
+
+def normalize(path):
+    """Generaliza segmentos variables (/posts/123/edit -> ^/posts/[0-9]+/edit$)."""
+    if any(c in path for c in "[]^\\"):
+        return path, False
+    segs = path.split("/")
+    kinds = []
+    for s in segs:
+        if RE_NUM.match(s):
+            kinds.append("[0-9]+")
+        elif RE_UUID.match(s):
+            kinds.append("[0-9a-fA-F-]+")
+        elif RE_HEX.match(s):
+            kinds.append("[0-9a-fA-F]+")
+        else:
+            kinds.append(None)
+    if not any(kinds):
+        return path, False
+    return "^" + "/".join(k if k else rx_escape(s) for s, k in zip(segs, kinds)) + "$", True
+
+
+def next_id(host):
+    base = 10199
+    try:
+        txt = open(os.path.join(SITES, f"{host}.conf")).read()
+        ids = [int(x) for x in re.findall(r"id:(\d+)", txt)]
+        base = max([base] + ids)
+    except FileNotFoundError:
+        pass
+    return base + 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Propone exclusiones CRS desde el audit log")
+    ap.add_argument("host", nargs="?", default="")
+    ap.add_argument("--min-ips", type=int, default=2)
+    ap.add_argument("--log", default=os.environ.get("WAF_AUDIT_LOG") or audit_path())
+    ap.add_argument("--all", action="store_true")
+    a = ap.parse_args()
+
+    files = sorted(glob.glob(a.log + "*"))
+    if not files:
+        sys.exit(f"No existe {a.log}")
+    nets = internal_nets()
+
+    def trusted(ip):
+        try:
+            addr = ipaddress.ip_address(ip)
+            return addr.is_loopback is False and any(addr in n for n in nets)
+        except ValueError:
+            return False
+
+    agg = defaultdict(lambda: {"hits": 0, "ips": set(), "trusted": 0, "msg": "", "sample": "", "paths": set()})
+    stats = defaultdict(int)
+    for f in files:
+        with open_any(f) as fh:
+            first = fh.read(1); fh.seek(0)
+            gen = tx_json(fh) if first == "{" else tx_native(fh)
+            for tx in gen:
+                stats["tx"] += 1
+                if a.host and tx["host"] != a.host:
+                    continue
+                if tx["status"] == "404":
+                    stats["desc_404"] += 1; continue
+                tags = set()
+                for m in tx["msgs"]:
+                    tags.update(RE_TAG.findall(m))
+                if any(t.startswith("attack-reputation") for t in tags) or "attack-scanner" in tags:
+                    stats["desc_scanner"] += 1; continue
+                if len(tags & ATTACK_TAGS) >= 3:
+                    stats["desc_multiataque"] += 1; continue
+                path = tx["uri"].split("?", 1)[0] or "/"
+                npath, gen_flag = normalize(path)
+                for m in tx["msgs"]:
+                    rid = (RE_ID.search(m) or [None, ""])[1]
+                    if not rid or rid in SKIP_RULES or not rid.startswith("9") or len(rid) != 6:
+                        continue
+                    vm = RE_VAR.search(m)
+                    if vm:
+                        var, val = vm.group(1), vm.group(2)
+                    else:
+                        dm = RE_DATA.search(m)
+                        wm = RE_WITHIN.search(dm.group(1)) if dm else None
+                        if not wm:
+                            continue
+                        var, val = wm.group(1), wm.group(2)
+                    if not var or var.startswith("TX:"):
+                        continue
+                    if "'" in var or '"' in var or "'" in npath or '"' in npath:
+                        continue
+                    k = (tx["host"], npath, gen_flag, rid, var)
+                    e = agg[k]
+                    e["hits"] += 1; e["ips"].add(tx["ip"]); e["paths"].add(path)
+                    e["trusted"] += 1 if trusted(tx["ip"]) else 0
+                    e["msg"] = (RE_MSG.search(m) or [None, ""])[1]
+                    if not e["sample"]:
+                        e["sample"] = val[:60].replace("\n", " ")
+
+    if not agg:
+        print(f"# Sin candidatos. Transacciones leídas: {stats['tx']}")
+        return
+
+    by_host = defaultdict(lambda: defaultdict(list))
+    for (host, npath, gen_flag, rid, var), e in agg.items():
+        conf = "ALTA" if e["trusted"] or len(e["ips"]) >= max(3, a.min_ips + 1) else ("MEDIA" if len(e["ips"]) >= a.min_ips else "BAJA")
+        by_host[host][(npath, gen_flag)].append((conf, rid, var, e))
+
+    print("# Propuestas de exclusión CRS generadas por waf-suggest. REVISA cada una antes de pegarla.")
+    print(f"# Log: {a.log}  |  transacciones: {stats['tx']}  |  descartadas: 404={stats['desc_404']}"
+          f" escáner={stats['desc_scanner']} multi-ataque={stats['desc_multiataque']}")
+    print("# Confianza: ALTA = desde LAN/VPN o muchas IPs | MEDIA = varias IPs | BAJA = 1 IP (probable ataque, comentada)")
+    print("# Pega las líneas activas dentro del bloque server { } del sitio y luego: nginx -t && systemctl reload nginx\n")
+    for host in sorted(by_host):
+        nid = next_id(host)
+        print(f"##### {host or '(sin Host)'}  ->  {SITES}/{host}.conf")
+        for (npath, gen_flag), items in sorted(by_host[host].items()):
+            items.sort(key=lambda x: (-x[3]["hits"], x[1]))
+            active = [i for i in items if i[0] != "BAJA"]
+            low = [i for i in items if i[0] == "BAJA"]
+            if not active and not (low and a.all):
+                continue
+            op = "@rx" if gen_flag else "@streq"
+            example = sorted(items[0][3]["paths"])[0]
+            print(f"\n# Ruta: {npath}" + (f"   (ej: {example})" if gen_flag else ""))
+            for conf, rid, var, e in items:
+                if conf == "BAJA" and not a.all:
+                    continue
+                print(f"#   [{conf}] {rid} {var}: {e['hits']} hits, {len(e['ips'])} IPs ({e['trusted']} LAN/VPN) - {e['msg']}")
+                print(f"#          valor: {e['sample']}")
+            if active:
+                ctls = ",".join(f"ctl:ruleRemoveTargetById={rid};{var}" for _, rid, var, _ in active)
+                print(f"modsecurity_rules 'SecRule REQUEST_FILENAME \"{op} {npath}\" \"id:{nid},phase:1,pass,nolog,t:none,{ctls}\"';")
+                nid += 1
+            if low and a.all:
+                ctls = ",".join(f"ctl:ruleRemoveTargetById={rid};{var}" for _, rid, var, _ in low)
+                print(f"# modsecurity_rules 'SecRule REQUEST_FILENAME \"{op} {npath}\" \"id:{nid},phase:1,pass,nolog,t:none,{ctls}\"';")
+                nid += 1
+        print()
+
+
+if __name__ == "__main__":
+    main()

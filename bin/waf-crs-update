@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Actualiza OWASP CRS en la VARIANTE NATIVA (en WAFControl usa su "CRS Version Switcher").
+# Valida las reglas nuevas en un Nginx temporal ANTES de activarlas; si algo falla, no cambia nada.
+#
+#   waf-crs-update                 última versión de la rama (default 4.25 LTS)
+#   waf-crs-update 4.25.3          versión específica
+#   waf-crs-update --from-tarball coreruleset-4.25.3.tar.gz   (sin internet)
+#   waf-crs-update --rollback      vuelve a la versión anterior
+#   waf-crs-update --list          versiones instaladas y disponibles
+#   CRS_BRANCH=4.25                rama a seguir (LTS; requiere libmodsecurity >= 3.0.16)
+#   CRS_BRANCH=latest              última versión principal (funciona con libmodsecurity 3.0.12 de Ubuntu)
+set -euo pipefail
+
+MS=/etc/nginx/modsec
+BRANCH="${CRS_BRANCH:-4.25}"
+KEEP=3
+die()  { echo "ERROR: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+
+[ "$EUID" -eq 0 ] || die "ejecuta como root"
+grep -q 'WAFCONTROL' /etc/nginx/nginx.conf 2>/dev/null && die "CRS gestionado por WAFControl: usa su CRS Version Switcher"
+[ -d "$MS" ] || die "no existe $MS (ejecuta 02-install-modsec.sh)"
+
+current() { readlink "$MS/crs" 2>/dev/null | sed 's#.*/##; s#^coreruleset-##' || true; }
+
+latest_in_branch() {
+  local re="^v${BRANCH//./\\.}\.[0-9]+$"
+  [ "$BRANCH" = "latest" ] && re='^v4\.[0-9]+\.[0-9]+$'
+  curl -fsSL "https://api.github.com/repos/coreruleset/coreruleset/tags?per_page=100" \
+    | jq -r '.[].name' | grep -E "$re" | sed 's/^v//' | sort -V | tail -1
+}
+
+libmodsec_hint() {  # CRS 4.25.1+ LTS usa sintaxis (XML://@*) que libmodsecurity < 3.0.16 no acepta
+  local lv; lv="$(dpkg-query -W -f='${Version}' 'libmodsecurity3*' 2>/dev/null | head -1 | sed 's/-.*//')"
+  if [ -n "$lv" ] && dpkg --compare-versions "$lv" lt 3.0.16; then
+    echo "NOTA: libmodsecurity $lv < 3.0.16 no carga CRS 4.25.1+ LTS. Opciones:" >&2
+    echo "      CRS_BRANCH=latest waf-crs-update     (rama principal, no usa esa sintaxis)" >&2
+    echo "      o actualizar libmodsecurity a >= 3.0.16 y mantener la rama LTS" >&2
+  fi
+}
+
+fetch() {  # $1 = versión
+  local v="$1" tmp
+  [ -d "$MS/coreruleset-$v/rules" ] && { info "CRS $v ya descargado"; return; }
+  tmp="$(mktemp -d)"
+  info "Descargando CRS $v"
+  curl -fsSL "https://github.com/coreruleset/coreruleset/archive/refs/tags/v$v.tar.gz" -o "$tmp/crs.tgz"
+  echo "    sha256: $(sha256sum "$tmp/crs.tgz" | cut -d' ' -f1)"
+  tar xzf "$tmp/crs.tgz" -C "$tmp"
+  [ -d "$tmp/coreruleset-$v/rules" ] || die "tarball inesperado"
+  mv "$tmp/coreruleset-$v" "$MS/"
+  rm -rf "$tmp"
+}
+
+from_tarball() {  # $1 = archivo; imprime la versión
+  local f="$1" tmp d v
+  [ -f "$f" ] || die "no existe $f"
+  tmp="$(mktemp -d)"; tar xzf "$f" -C "$tmp"
+  d="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d -name 'coreruleset-*' | head -1)"
+  [ -n "$d" ] && [ -d "$d/rules" ] || die "el tarball no contiene coreruleset-X/rules"
+  v="${d##*/coreruleset-}"
+  [ -d "$MS/coreruleset-$v" ] || mv "$d" "$MS/"
+  rm -rf "$tmp"; echo "$v"
+}
+
+test_rules() {  # $1 = directorio CRS; levanta un nginx -t aislado con esas reglas
+  local crs="$1" t; t="$(mktemp -d)"
+  cat > "$t/main.conf" <<EOF
+Include $MS/modsecurity.conf
+Include $MS/crs-setup.conf
+Include $crs/rules/*.conf
+EOF
+  cat > "$t/nginx.conf" <<EOF
+include /etc/nginx/modules-enabled/*.conf;
+pid $t/nginx.pid;
+error_log $t/error.log;
+events {}
+http {
+  modsecurity on;
+  modsecurity_rules_file $t/main.conf;
+  server { listen 127.0.0.1:65080; }
+}
+EOF
+  if nginx -t -q -c "$t/nginx.conf" 2>"$t/out"; then rm -rf "$t"; return 0; fi
+  cat "$t/out" >&2; rm -rf "$t"; return 1
+}
+
+activate() {  # $1 = versión
+  local v="$1" prev dir
+  dir="$MS/coreruleset-$v"
+  prev="$(current)"
+  [ "$v" = "$prev" ] && { info "CRS $v ya está activo"; return; }
+  if [ ! -f "$MS/crs-setup.conf" ]; then
+    cp "$dir/crs-setup.conf.example" "$MS/crs-setup.conf"
+    info "crs-setup.conf creado desde el ejemplo de $v"
+  elif [ -n "$prev" ] && ! diff -q "$MS/coreruleset-$prev/crs-setup.conf.example" "$dir/crs-setup.conf.example" >/dev/null 2>&1; then
+    echo "AVISO: crs-setup.conf.example cambió entre $prev y $v. Revisa:"
+    echo "       diff $MS/coreruleset-$prev/crs-setup.conf.example $dir/crs-setup.conf.example"
+  fi
+
+  info "Validando reglas de CRS $v en Nginx temporal"
+  if ! test_rules "$dir"; then
+    rm -rf "${dir:?}"
+    libmodsec_hint
+    die "las reglas de $v no cargan; CRS activo sin cambios (${prev:-ninguno})"
+  fi
+
+  ln -sfn "coreruleset-$v" "$MS/crs.new" && mv -T "$MS/crs.new" "$MS/crs"
+  [ -n "$prev" ] && echo "$prev" > "$MS/.crs-previous"
+
+  if nginx -t -q 2>/dev/null; then
+    if pgrep -x nginx >/dev/null; then systemctl reload nginx; fi
+  elif [ -n "$prev" ]; then
+    ln -sfn "coreruleset-$prev" "$MS/crs"
+    nginx -t || true; die "nginx -t falló con $v; revertido a $prev"
+  else
+    echo "AVISO: CRS $v validado, pero la config actual de Nginx no pasa nginx -t (problema ajeno al CRS):"
+    nginx -t || true
+  fi
+  command -v etckeeper >/dev/null && etckeeper commit "CRS $prev -> $v" >/dev/null || true
+  info "CRS activo: $v (anterior: ${prev:-ninguno})"
+  prune
+}
+
+prune() {
+  local cur; cur="$(current)"
+  find "$MS" -mindepth 1 -maxdepth 1 -type d -name 'coreruleset-*' -printf '%f\n' \
+    | sed 's/^coreruleset-//' | sort -V | grep -vxF "$cur" | head -n -$((KEEP-1)) \
+    | while read -r old; do rm -rf "${MS:?}/coreruleset-$old"; info "Eliminado CRS $old"; done
+}
+
+case "${1:-}" in
+  --list)
+    echo "Activo: $(current)"; echo "Instalados:"; find "$MS" -maxdepth 1 -type d -name 'coreruleset-*' -printf '  %f\n' | sort -V
+    echo "Última en rama $BRANCH: $(latest_in_branch || echo '?')" ;;
+  --rollback)
+    [ -f "$MS/.crs-previous" ] || die "no hay versión anterior registrada"
+    activate "$(cat "$MS/.crs-previous")" ;;
+  --from-tarball)
+    v="$(from_tarball "${2:?falta archivo}")"; activate "$v" ;;
+  --install|"")
+    v="${2:-}"; [ "${1:-}" = "--install" ] || v=""
+    [ -n "$v" ] || v="$(latest_in_branch || true)"; [ -n "$v" ] || die "no pude obtener la última versión de la rama $BRANCH"
+    fetch "$v"; activate "$v" ;;
+  [0-9]*)
+    fetch "$1"; activate "$1" ;;
+  *) sed -n '2,11p' "$0"; exit 1 ;;
+esac

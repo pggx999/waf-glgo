@@ -1,0 +1,6 @@
+*.tgz
+*.tar.gz
+__pycache__/
+*.pyc
+*.bak
+.env
