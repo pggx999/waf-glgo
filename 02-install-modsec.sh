@@ -41,7 +41,7 @@ Include $MS/crs-setup.conf
 Include $MS/crs/rules/*.conf
 EOF
 
-install -m 755 "$SRC"/bin/waf-* /usr/local/sbin/
+"$SRC/tools-install.sh"
 if [ -n "${CRS_TARBALL:-}" ]; then
   /usr/local/sbin/waf-crs-update --from-tarball "$CRS_TARBALL"     # instalación sin internet
 else

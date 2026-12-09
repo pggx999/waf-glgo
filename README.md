@@ -27,8 +27,9 @@ El kit trae dos variantes con la misma base. Puedes levantar ambas en paralelo p
 | `02-install-wafcontrol.sh` | ✓ | | Ejecuta el instalador oficial de WAFControl (interactivo) |
 | `02-install-modsec.sh` | | ✓ | Instala Nginx + ModSecurity (paquetes Ubuntu) + CRS 4.25 LTS |
 | `03-overlay.sh` | ✓ | ✓ | IP real, rate limiting, perfiles Laravel/Synology, fail2ban L7, default server |
+| `tools-install.sh` | ✓ | ✓ | Instala o actualiza los comandos `waf-*` y la plantilla de sitios (después de `git pull`) |
 | `waf-test.sh` | ✓ | ✓ | Lanza payloads de ataque contra un sitio |
-| `waf-newsite` | ✓ | ✓ | Crea un sitio: `laravel`, `synology` o `generic` |
+| `waf-newsite` | ✓ | ✓ | Crea un sitio: `laravel`, `synology` o `generic`; upstream con o sin ruta |
 | `waf-mode` | ✓ | ✓ | Cambia un sitio entre `detect` y `block` |
 | `waf-top-rules` | ✓ | ✓ | Reglas que más disparan, por URI |
 | `waf-suggest` | ✓ | ✓ | Propone exclusiones (`modsecurity_rules` listas para pegar) a partir del audit log |
@@ -38,19 +39,19 @@ El kit trae dos variantes con la misma base. Puedes levantar ambas en paralelo p
 
 ```bash
 # 0) En el host Proxmox
-tar xzf waf-lxc.tar.gz && cd waf-lxc
+git clone https://github.com/pggx999/waf-glgo && cd waf-glgo
 VARIANT=wafcontrol CTID=150 IP_CIDR=192.168.1.50/24 GW=192.168.1.1 ./00-pct-create.sh
 VARIANT=nativo     CTID=151 IP_CIDR=192.168.1.51/24 GW=192.168.1.1 ./00-pct-create.sh
-pct push 150 ../waf-lxc.tar.gz /root/waf-lxc.tar.gz      # lo mismo para el 151
 pct enter 150
 
 # 1) En cada LXC
-cd /root && tar xzf waf-lxc.tar.gz && cd waf-lxc
+apt-get update && apt-get -y install git
+git clone https://github.com/pggx999/waf-glgo /root/waf-glgo && cd /root/waf-glgo
 ./01-prepare.sh
 
 # 2) Según la variante
 ./02-install-wafcontrol.sh     # A: nginx | ip | sin SSL | PostgreSQL nuevo | Basic Auth: sí
-./02-install-modsec.sh         # B: CRS 4.25.x más reciente (o: ./02-install-modsec.sh 4.25.2)
+CRS_BRANCH=latest ./02-install-modsec.sh   # B: ver nota sobre libmodsecurity
 
 # 3) En ambas
 PFSENSE_IP="192.168.1.1" INTERNAL_NETS="192.168.1.0/24 10.8.0.0/24" ./03-overlay.sh
@@ -58,13 +59,23 @@ PFSENSE_IP="192.168.1.1" INTERNAL_NETS="192.168.1.0/24 10.8.0.0/24" ./03-overlay
 # 4) Sitios (parten en modo detect)
 waf-newsite laravel  app.example.com   http://IP_APACHE:80 --session-cookie miapp_session
 waf-newsite synology photos.example.com https://IP_SYNOLOGY:PUERTO_APP
+waf-newsite generic  zabbix.example.com http://IP_ZABBIX/zabbix               # / redirige a /zabbix/
 ./waf-test.sh app.example.com
+```
+
+### Actualizar el kit
+
+```bash
+cd /root/waf-glgo && git pull && ./tools-install.sh   # actualiza comandos waf-* y plantilla de sitios
 ```
 
 Notas:
 - **`PFSENSE_IP`:** la IP con la que el pfSense llega al LXC (la de la interfaz o VLAN), no la pública.
 - **`--session-cookie`:** es `Str::slug(APP_NAME, '_').'_session'`, o `SESSION_COOKIE` en `.env`.
-- **Upstream:** usa una IP y no un hostname, porque `proxy_pass` usa una variable.
+- **Upstream:** `http(s)://IP[:PUERTO][/ruta]`. Usa una IP y no un hostname, porque `proxy_pass` usa una variable.
+- **Upstream con ruta** (ej. Zabbix en `/zabbix`): por defecto `/` redirige a `/zabbix/` y todo lo demás pasa tal cual, que es lo más compatible. Con `--strip-path` la app queda publicada en la raíz (`zabbix.example.com/` = `/zabbix/` del backend; reescribe redirecciones y cookies). Si la app genera enlaces absolutos a `/zabbix/` en el HTML, usa el modo por defecto.
+- **Perfiles:** `laravel`, `synology` o `generic`. Para cualquier otra app (Zabbix, Grafana, etc.) usa `generic`.
+- **PATH:** los comandos `waf-*` quedan en `/usr/local/sbin`. Si una shell abierta con `pct enter` no los encuentra, abre una nueva o ejecuta `. /etc/profile.d/waf-glgo.sh`.
 - **Variante A:** en el panel, *CRS Version Switcher* → **4.25.x LTS**. Además, en los ajustes de ModSecurity, deja `SecAuditLogParts ABFHZ` para que el audit log no guarde cuerpos de request (contraseñas). La variante B ya viene así.
 - **Variante B sin acceso a GitHub:** `CRS_TARBALL=/root/coreruleset-4.25.2.tar.gz ./02-install-modsec.sh`.
 - **Variante B y libmodsecurity:** Ubuntu 24.04 trae libmodsecurity 3.0.12, que no carga CRS 4.25.1+ LTS (requiere 3.0.16 o superior). Instala la rama principal con `CRS_BRANCH=latest ./02-install-modsec.sh` y actualiza con `CRS_BRANCH=latest waf-crs-update`. Para volver a la LTS hay que compilar libmodsecurity 3.0.16 o superior.

@@ -76,7 +76,7 @@ EOF
 fi
 
 # --- herramientas ---
-install -m 755 "$SRC"/bin/waf-* /usr/local/sbin/
+"$SRC/tools-install.sh"
 
 # --- fail2ban ---
 export DEBIAN_FRONTEND=noninteractive

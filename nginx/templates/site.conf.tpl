@@ -17,8 +17,5 @@ server {
     proxy_connect_timeout 10s;
 {{LIMITS}}
 
-    location / {
-        include snippets/waf-proxy.conf;
-        proxy_pass $waf_upstream;
-    }
+{{ROOT_LOCATION}}
 }

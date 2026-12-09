@@ -47,4 +47,4 @@ pct create "$CTID" "${TPL_STORAGE}:vztmpl/${TPL}" \
 
 pct start "$CTID"
 echo "LXC $CTID ($VARIANT) creado: ${CORES} vCPU, ${MEMORY} MB, ${DISK_GB} GB"
-echo "Copia el kit: pct push $CTID waf-lxc.tar.gz /root/waf-lxc.tar.gz && pct enter $CTID"
+echo "Siguiente: pct enter $CTID  y dentro: apt-get update && apt-get -y install git && git clone https://github.com/pggx999/waf-glgo /root/waf-glgo"
