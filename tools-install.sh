@@ -8,9 +8,20 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 install -d /usr/local/sbin
 install -m 755 "$SRC"/bin/waf-* /usr/local/sbin/
 
-# Plantilla de sitios (solo si el overlay ya se instaló)
+# Plantilla y snippets del kit (solo si el overlay ya se instaló).
+# Los snippets son del kit: tus ajustes por sitio van en /etc/nginx/sites-available/<dominio>.conf
 if [ -d /etc/nginx/waf/templates ]; then
   install -m 644 "$SRC/nginx/templates/site.conf.tpl" /etc/nginx/waf/templates/
+  BK="/var/backups/waf-snippets-$(date +%Y%m%d-%H%M%S).tgz"
+  tar czf "$BK" -C / etc/nginx/snippets 2>/dev/null || true
+  install -m 644 "$SRC"/nginx/snippets/waf-*.conf /etc/nginx/snippets/
+  if nginx -t 2>/dev/null; then
+    pgrep -x nginx >/dev/null && systemctl reload nginx
+    echo "Snippets actualizados y Nginx recargado (respaldo: $BK)"
+  else
+    tar xzf "$BK" -C / && nginx -t || true
+    echo "AVISO: nginx -t falló con los snippets nuevos; restaurados desde $BK" >&2
+  fi
 fi
 
 # PATH: `pct enter` puede abrir una shell sin /usr/local/sbin

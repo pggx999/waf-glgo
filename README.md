@@ -27,7 +27,7 @@ El kit trae dos variantes con la misma base. Puedes levantar ambas en paralelo p
 | `02-install-wafcontrol.sh` | ✓ | | Ejecuta el instalador oficial de WAFControl (interactivo) |
 | `02-install-modsec.sh` | | ✓ | Instala Nginx + ModSecurity (paquetes Ubuntu) + CRS 4.25 LTS |
 | `03-overlay.sh` | ✓ | ✓ | IP real, rate limiting, perfiles Laravel/Synology, fail2ban L7, default server |
-| `tools-install.sh` | ✓ | ✓ | Instala o actualiza los comandos `waf-*` y la plantilla de sitios (después de `git pull`) |
+| `tools-install.sh` | ✓ | ✓ | Instala o actualiza los comandos `waf-*`, la plantilla y los snippets, y recarga Nginx (después de `git pull`) |
 | `waf-test.sh` | ✓ | ✓ | Lanza payloads de ataque contra un sitio |
 | `waf-newsite` | ✓ | ✓ | Crea un sitio: `laravel`, `synology` o `generic`; upstream con o sin ruta |
 | `waf-sites` | ✓ | ✓ | Lista los sitios: estado, modo, perfil y upstream |
@@ -122,7 +122,7 @@ En HAProxy, crea dos backends (`waf_a` → `IP_150:80` y `waf_b` → `IP_151:80`
 | Rate limit general | 20 r/s por IP. Ráfaga de 60 (Laravel) o 200 (Synology). |
 | Rate limit de login | 10/min por IP en `POST /login`, `/register`, `/forgot-password`, `/two-factor-challenge`, `/admin/login` y `SYNO.API.Auth` en la URL. Responde 429. |
 | fail2ban (L7) | 5 bloqueos de ModSecurity, o 10 rechazos de login, en 10 min → ban de 1 h, creciente hasta 1 semana. El ban se aplica en Nginx (geo map), no con iptables, porque todo llega desde el pfSense. |
-| Laravel | Excluye del CRS `XSRF-TOKEN`, la cookie de sesión y `X-XSRF-TOKEN`. Telescope, Horizon, Pulse, Debugbar e Ignition solo desde LAN/VPN. `vendor/`, `storage/logs`, `*.sql`, `*.bak` → 404. |
+| Laravel | Excluye del CRS `XSRF-TOKEN`, la cookie de sesión y `X-XSRF-TOKEN`. Telescope, Horizon, Pulse, Debugbar e Ignition solo desde LAN/VPN. `vendor/phpunit`, `vendor/composer`, `storage/logs`, `*.sql`, `*.bak` → 404 (el resto de `/vendor/` pasa: ahí van los assets publicados de paquetes). |
 | Synology | Sin límite de tamaño en Nginx y timeouts de 1 h. Si `Content-Length` supera 13 MB no se inspecciona el cuerpo (sí la URI, la query y los headers). |
 | Común | `.env`, `.git` y archivos ocultos → 404. `server_tokens off`. |
 
