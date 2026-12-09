@@ -7,6 +7,8 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 
 install -d /usr/local/sbin
 install -m 755 "$SRC"/bin/waf-* /usr/local/sbin/
+install -d /usr/local/lib/waf-glgo
+install -m 644 "$SRC"/lib/*.py /usr/local/lib/waf-glgo/
 
 # Plantilla y snippets del kit (solo si el overlay ya se instaló).
 # Los snippets son del kit: tus ajustes por sitio van en /etc/nginx/sites-available/<dominio>.conf

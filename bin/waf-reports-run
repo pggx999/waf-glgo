@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Genera los reportes HTML estáticos del WAF (lo ejecuta el timer waf-reports.timer).
+#   index.html            reporte del WAF (waf-report): bloqueos, ModSecurity, fail2ban, por sitio
+#   goaccess/all.html     tráfico de todos los sitios (GoAccess)
+#   goaccess/bloqueados.html  solo peticiones 403/429, con query string (GoAccess)
+#   goaccess/<dominio>.html   tráfico por sitio (GoAccess)
+# Config: /etc/waf-glgo/reports.conf
+set -euo pipefail
+
+CONF=/etc/waf-glgo/reports.conf
+REPORT_DIR=/var/www/waf-reports
+REPORT_DAYS=7
+GEOIP_DB=""
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+
+LOGS=/var/log/nginx
+GA_FMT='%h %^[%d:%t %^] "%r" %s %b "%R" "%u" host=%v rt=%T %^'
+GA_OPTS=(--log-format="$GA_FMT" --date-format='%d/%b/%Y' --time-format='%T'
+         --no-global-config --no-progress --keep-last="$REPORT_DAYS"
+         --ignore-panel=REMOTE_USER --ignore-panel=KEYPHRASES)
+[ -n "$GEOIP_DB" ] && [ -f "$GEOIP_DB" ] && GA_OPTS+=(--geoip-database="$GEOIP_DB")
+
+GA="$REPORT_DIR/goaccess"
+install -d -m 755 "$REPORT_DIR" "$GA"
+
+shopt -s nullglob
+sites=()
+for f in "$LOGS"/*.access.log; do sites+=("$(basename "$f" .access.log)"); done
+
+ga() {  # $1 = salida, $2 = título; stdin = log
+  local out="$1" title="$2"
+  goaccess - "${GA_OPTS[@]}" "${@:3}" --html-report-title="$title" -o "$out.tmp.html" >/dev/null 2>&1 \
+    && mv -f "$out.tmp.html" "$out" || { rm -f "$out.tmp.html"; echo "AVISO: GoAccess falló para $title" >&2; }
+}
+
+links="Tráfico global=goaccess/all.html;Bloqueados 403/429=goaccess/bloqueados.html"
+if [ ${#sites[@]} -gt 0 ]; then
+  zcat -f "$LOGS"/*.access.log* | ga "$GA/all.html" "WAF · todos los sitios" --no-query-string
+  zcat -f "$LOGS"/*.access.log* | awk '$9 == 403 || $9 == 429' | ga "$GA/bloqueados.html" "WAF · bloqueados (403/429)" --4xx-to-unique-count
+  for s in "${sites[@]}"; do
+    zcat -f "$LOGS/$s".access.log* | ga "$GA/$s.html" "WAF · $s" --no-query-string
+    links+=";$s=goaccess/$s.html"
+  done
+fi
+# reportes de sitios que ya no existen
+for f in "$GA"/*.html; do
+  b="$(basename "$f" .html)"
+  case "$b" in all|bloqueados) continue ;; esac
+  [ -f "$LOGS/$b.access.log" ] || rm -f "$f"
+done
+
+/usr/local/sbin/waf-report --out "$REPORT_DIR/index.html" --days "$REPORT_DAYS" --links "$links"

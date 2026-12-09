@@ -28,6 +28,7 @@ El kit trae dos variantes con la misma base. Puedes levantar ambas en paralelo p
 | `02-install-modsec.sh` | | ✓ | Instala Nginx + ModSecurity (paquetes Ubuntu) + CRS 4.25 LTS |
 | `03-overlay.sh` | ✓ | ✓ | IP real, rate limiting, perfiles Laravel/Synology, fail2ban L7, default server |
 | `tools-install.sh` | ✓ | ✓ | Instala o actualiza los comandos `waf-*`, la plantilla y los snippets, y recarga Nginx (después de `git pull`) |
+| `04-install-reports.sh` | ✓ | ✓ | Reportes HTML estáticos (GoAccess + `waf-report`), regenerados cada 10 min y servidos solo a LAN/VPN |
 | `waf-test.sh` | ✓ | ✓ | Lanza payloads de ataque contra un sitio |
 | `waf-newsite` | ✓ | ✓ | Crea un sitio: `laravel`, `synology` o `generic`; upstream con o sin ruta |
 | `waf-sites` | ✓ | ✓ | Lista los sitios: estado, modo, perfil y upstream |
@@ -36,6 +37,8 @@ El kit trae dos variantes con la misma base. Puedes levantar ambas en paralelo p
 | `waf-top-rules` | ✓ | ✓ | Reglas que más disparan, por URI |
 | `waf-suggest` | ✓ | ✓ | Propone exclusiones (`modsecurity_rules` listas para pegar) a partir del audit log |
 | `waf-crs-update` | | ✓ | Actualiza CRS con validación previa; `--rollback` para volver atrás |
+| `waf-report` | ✓ | ✓ | Genera el reporte del WAF: IPs/URLs más bloqueadas, reglas ModSecurity, fail2ban, por sitio |
+| `waf-reports-run` | ✓ | ✓ | Regenera todos los reportes (lo usa el timer) |
 
 ## Instalación
 
@@ -125,6 +128,25 @@ En HAProxy, crea dos backends (`waf_a` → `IP_150:80` y `waf_b` → `IP_151:80`
 | Laravel | Excluye del CRS `XSRF-TOKEN`, la cookie de sesión y `X-XSRF-TOKEN`. Telescope, Horizon, Pulse, Debugbar e Ignition solo desde LAN/VPN. `vendor/phpunit`, `vendor/composer`, `storage/logs`, `*.sql`, `*.bak` → 404 (el resto de `/vendor/` pasa: ahí van los assets publicados de paquetes). |
 | Synology | Sin límite de tamaño en Nginx y timeouts de 1 h. Si `Content-Length` supera 13 MB no se inspecciona el cuerpo (sí la URI, la query y los headers). |
 | Común | `.env`, `.git` y archivos ocultos → 404. `server_tokens off`. |
+
+## Reportes (HTML estático)
+
+```bash
+./04-install-reports.sh            # opcional: REPORT_PORT=8090 REPORT_DAYS=7 GEOIP_DB=/ruta/pais.mmdb
+```
+
+Se abren en `http://IP_LXC:8090/`, solo desde las redes de `INTERNAL_NETS`; desde otras IPs responde 403. Se regeneran cada 10 minutos con `waf-reports.timer`, o a mano con `waf-reports-run`.
+
+| Página | Fuente | Qué muestra |
+|---|---|---|
+| `index.html` (waf-report) | access logs, audit log, fail2ban | Resumen y actividad por día; IPs y URLs más bloqueadas (403/429, con query); IPs y URLs más visitadas; reglas, IPs y URIs que más disparan ModSecurity (incluye modo detect); baneadas ahora, reincidentes, baneos por jail y últimos eventos; detalle por sitio |
+| `goaccess/all.html` | access logs | Tráfico de todos los sitios: visitantes, URLs, códigos, user agents, horas |
+| `goaccess/bloqueados.html` | access logs (solo 403/429) | Lo mismo, pero solo de lo bloqueado y con query string, para ver los payloads |
+| `goaccess/<dominio>.html` | access log del sitio | Tráfico por sitio |
+
+- **Ventana:** `REPORT_DAYS` (7 por defecto), limitada por la retención de logs (Nginx: 14 días; fail2ban: 4 semanas).
+- **Países:** opcional, con una base `.mmdb` en `GEOIP_DB` (DB-IP Lite o MaxMind GeoLite2-Country).
+- **Configuración:** `/etc/waf-glgo/reports.conf`. Los reportes contienen IPs y URLs, así que no los publiques en HAProxy.
 
 ## Afinar con `waf-suggest` y pasar a bloqueo
 

@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""
+waf-report: genera un reporte HTML estático del WAF (sin dependencias, sin JS).
+
+Fuentes:
+  - access logs de Nginx por sitio (/var/log/nginx/<dominio>.access.log*): tráfico, 403 y 429
+  - audit log de ModSecurity: reglas, IPs y URIs que disparan (modo detect y block)
+  - fail2ban: /var/log/fail2ban.log* (historial) y /etc/nginx/waf/banned.conf (baneadas ahora)
+
+Uso: waf-report [--out /var/www/waf-reports/index.html] [--days 7] [--top 20]
+"""
+import argparse, glob, html, os, re, socket, sys
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+
+LIB_DIRS = ["/usr/local/lib/waf-glgo", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")]
+sys.path[:0] = [d for d in LIB_DIRS if os.path.isdir(d)]
+from waflib import SKIP_RULES, RE_MSG, audit_path, iter_transactions, open_any, rule_var  # noqa: E402
+
+NGX_LOGS = "/var/log/nginx"
+F2B_LOG = "/var/log/fail2ban.log"
+BANFILE = "/etc/nginx/waf/banned.conf"
+
+RE_ACCESS = re.compile(
+    r'^(\S+) \S+ \S+ \[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2})[^\]]*\] "([^"]*)" (\d{3}) \S+ "[^"]*" "([^"]*)"(?: host=(\S+))?')
+RE_F2B = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ fail2ban\.actions\s+\[\d+\]: NOTICE\s+\[([^\]]+)\] (Ban|Unban|Restore Ban) (\S+)")
+
+RE_DATE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
+esc = html.escape
+
+
+# ---------------------------------------------------------------- lectura
+def read_access(since):
+    """Devuelve contadores agregados del tráfico HTTP dentro de la ventana."""
+    d = {
+        "total": 0, "s403": 0, "s429": 0,
+        "by_day": defaultdict(Counter),             # día -> {req, 403, 429}
+        "ips": Counter(), "urls": Counter(),          # todo el tráfico
+        "blk_ips": Counter(), "blk_429": Counter(), "blk_urls": Counter(),
+        "blk_ip_sites": defaultdict(set), "blk_ip_last": {},
+        "sites": defaultdict(lambda: {"total": 0, "blk": 0, "ips": Counter(), "urls": Counter(),
+                                      "blk_ips": Counter(), "blk_urls": Counter()}),
+    }
+    files = [f for f in glob.glob(os.path.join(NGX_LOGS, "*.access.log*"))]
+    for f in sorted(files):
+        fallback_host = os.path.basename(f).split(".access.log")[0]
+        with open_any(f) as fh:
+            for line in fh:
+                m = RE_ACCESS.match(line)
+                if not m:
+                    continue
+                ip, ts, req, status, _ua, host = m.groups()
+                try:
+                    t = datetime.strptime(ts, "%d/%b/%Y:%H:%M:%S")
+                except ValueError:
+                    continue
+                if t < since:
+                    continue
+                host = host or fallback_host
+                parts = req.split(" ")
+                path = parts[1].split("?", 1)[0] if len(parts) >= 2 else req[:80]
+                day = t.strftime("%Y-%m-%d")
+                s = d["sites"][host]
+                d["total"] += 1; s["total"] += 1
+                d["by_day"][day]["req"] += 1
+                d["ips"][ip] += 1; d["urls"][(host, path)] += 1
+                s["ips"][ip] += 1; s["urls"][path] += 1
+                if status in ("403", "429"):
+                    full = parts[1] if len(parts) >= 2 else req[:120]
+                    d["by_day"][day][status] += 1
+                    d["s" + status] += 1
+                    d["blk_ips"][ip] += 1
+                    if status == "429":
+                        d["blk_429"][ip] += 1
+                    d["blk_urls"][(host, full[:200])] += 1
+                    d["blk_ip_sites"][ip].add(host)
+                    d["blk_ip_last"][ip] = max(t, d["blk_ip_last"].get(ip, t))
+                    s["blk"] += 1; s["blk_ips"][ip] += 1; s["blk_urls"][full[:200]] += 1
+    return d
+
+
+def read_audit(since):
+    d = {"tx": 0, "blocked_tx": 0, "by_day": Counter(), "rules": Counter(), "rule_blk": Counter(),
+         "rule_msg": {}, "ips": Counter(), "uris": Counter(), "sites": Counter()}
+    log = audit_path()
+    if not glob.glob(log + "*"):
+        return d, log
+    for tx in iter_transactions(log):
+        if tx.get("ts") and tx["ts"] < since:
+            continue
+        ids = []
+        for m in tx["msgs"]:
+            rid, _var, _val = rule_var(m)
+            if rid and rid not in SKIP_RULES and len(rid) == 6:
+                ids.append(rid)
+                d["rule_msg"].setdefault(rid, (RE_MSG.search(m) or [None, ""])[1])
+        if not ids:
+            continue
+        blocked = tx["status"] == "403"
+        d["tx"] += 1; d["blocked_tx"] += 1 if blocked else 0
+        if tx.get("ts"):
+            d["by_day"][tx["ts"].strftime("%Y-%m-%d")] += 1
+        d["ips"][tx["ip"]] += 1
+        d["uris"][(tx["host"], tx["uri"].split("?", 1)[0])] += 1
+        d["sites"][tx["host"]] += 1
+        for rid in set(ids):
+            d["rules"][rid] += 1
+            if blocked:
+                d["rule_blk"][rid] += 1
+    return d, log
+
+
+def read_fail2ban(since):
+    d = {"bans": 0, "by_day": Counter(), "ips": Counter(), "ip_jails": defaultdict(set),
+         "ip_last": {}, "jails": Counter(), "events": [], "now": {}}
+    for f in sorted(glob.glob(F2B_LOG + "*")):
+        try:
+            fh = open_any(f)
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                m = RE_F2B.match(line)
+                if not m:
+                    continue
+                ts, jail, action, ip = m.groups()
+                t = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+                if t < since:
+                    continue
+                d["events"].append((t, jail, action, ip))
+                if action == "Ban":
+                    d["bans"] += 1; d["by_day"][t.strftime("%Y-%m-%d")] += 1
+                    d["ips"][ip] += 1; d["ip_jails"][ip].add(jail); d["jails"][jail] += 1
+                    d["ip_last"][ip] = max(t, d["ip_last"].get(ip, t))
+    d["events"].sort(reverse=True)
+    # Baneadas ahora: lo que Nginx bloquea de verdad (geo map que escribe fail2ban)
+    last_jail = {}
+    for t, jail, action, ip in sorted(d["events"]):
+        if action in ("Ban", "Restore Ban"):
+            last_jail[ip] = (jail, t)
+    try:
+        for line in open(BANFILE):
+            p = line.split()
+            if p:
+                ip = p[0]
+                d["now"][ip] = last_jail.get(ip, ("?", None))
+    except FileNotFoundError:
+        pass
+    return d
+
+
+# ---------------------------------------------------------------- HTML
+CSS = """
+:root{--bg:#fff;--fg:#1d2433;--mut:#667085;--line:#e4e7ec;--card:#f8f9fb;--acc:#2f6fdf;--bad:#d64545;--warn:#d98b1f}
+@media(prefers-color-scheme:dark){:root{--bg:#12151c;--fg:#e6e9ef;--mut:#98a2b3;--line:#2a303c;--card:#1a1f29;--acc:#6b9cff;--bad:#ff6b6b;--warn:#f0a83c}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:20px 28px;border-bottom:1px solid var(--line)}h1{margin:0 0 4px;font-size:20px}
+header p{margin:0;color:var(--mut)}nav{margin-top:10px;display:flex;flex-wrap:wrap;gap:8px}
+nav a{color:var(--acc);text-decoration:none;border:1px solid var(--line);padding:3px 9px;border-radius:6px;font-size:13px}
+main{padding:20px 28px;max-width:1400px}h2{font-size:16px;margin:28px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+h3{font-size:14px;margin:16px 0 8px}.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px}.kpi b{display:block;font-size:22px}
+.kpi span{color:var(--mut);font-size:12px}.bad b{color:var(--bad)}.warn b{color:var(--warn)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(440px,1fr));gap:18px}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:600}td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.u{word-break:break-all;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+.bar{height:6px;background:var(--acc);border-radius:3px;min-width:2px}.bar.bad{background:var(--bad)}.bar.warn{background:var(--warn)}
+.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;background:var(--card);border:1px solid var(--line);margin-right:3px}
+.tag.bad{color:var(--bad);border-color:var(--bad)}details{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0}
+summary{cursor:pointer;font-weight:600}.mut{color:var(--mut)}footer{padding:20px 28px;color:var(--mut);font-size:12px}
+"""
+
+
+def table(headers, rows, num_cols=(), bar_col=None, bar_cls=""):
+    if not rows:
+        return '<p class="mut">Sin datos en la ventana.</p>'
+    mx = max((r[bar_col] for r in rows), default=1) if bar_col is not None else 1
+    out = ["<table><tr>" + "".join(f"<th>{esc(h)}</th>" for h in headers) + ("<th></th>" if bar_col is not None else "") + "</tr>"]
+    for r in rows:
+        tds = []
+        for i, v in enumerate(r):
+            if i in num_cols:
+                tds.append(f'<td class="n">{v:,}</td>'.replace(",", "."))
+            elif isinstance(v, tuple) and v and v[0] == "__html__":
+                tds.append(f"<td>{v[1]}</td>")
+            elif isinstance(v, str) and RE_DATE.match(v):
+                tds.append(f'<td class="n">{esc(v)}</td>')
+            elif isinstance(v, str) and (v.startswith("/") or "://" in v):
+                tds.append(f'<td class="u">{esc(v)}</td>')
+            else:
+                tds.append(f"<td>{esc(str(v))}</td>")
+        if bar_col is not None:
+            w = int(100 * r[bar_col] / mx) if mx else 0
+            tds.append(f'<td style="width:22%"><div class="bar {bar_cls}" style="width:{w}%"></div></td>')
+        out.append("<tr>" + "".join(tds) + "</tr>")
+    return "\n".join(out) + "</table>"
+
+
+def raw(s):
+    return ("__html__", s)
+
+
+def fmt_t(t):
+    return t.strftime("%Y-%m-%d %H:%M") if t else "-"
+
+
+def build(acc, aud, f2b, audit_log, days, top, links):
+    now = datetime.now()
+    banned_now = set(f2b["now"])
+    h = [f"<!doctype html><html lang='es'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+         f"<title>WAF · {esc(socket.gethostname())}</title><style>{CSS}</style></head><body><header>"
+         f"<h1>WAF · {esc(socket.gethostname())}</h1>"
+         f"<p>Últimos {days} días · generado {now:%Y-%m-%d %H:%M}</p>"]
+    if links:
+        h.append("<nav>" + "".join(f'<a href="{esc(u)}">{esc(t)}</a>' for t, u in links) + "</nav>")
+    h.append("</header><main>")
+
+    k = [("Peticiones", acc["total"], ""), ("Bloqueadas (403)", acc["s403"], "bad"),
+         ("Rate limit (429)", acc["s429"], "warn"), ("Peticiones con reglas ModSecurity", aud["tx"], "warn"),
+         ("…de ellas bloqueadas", aud["blocked_tx"], "bad"), ("Baneos fail2ban", f2b["bans"], "bad"),
+         ("IPs baneadas ahora", len(banned_now), "bad"), ("Sitios", len(acc["sites"]), "")]
+    h.append('<div class="kpis">' + "".join(
+        f'<div class="kpi {c}"><b>{v:,}</b><span>{esc(t)}</span></div>'.replace(",", ".") for t, v, c in k) + "</div>")
+
+    # Por día
+    dlist = [(now - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days - 1, -1, -1)]
+    rows = [(dd, acc["by_day"][dd]["req"], acc["by_day"][dd]["403"], acc["by_day"][dd]["429"],
+             aud["by_day"][dd], f2b["by_day"][dd]) for dd in dlist]
+    h.append("<h2>Actividad por día</h2>")
+    h.append(table(["Día", "Peticiones", "403", "429", "Detecciones", "Baneos"], rows, num_cols=(1, 2, 3, 4, 5), bar_col=1))
+
+    # Bloqueos HTTP
+    h.append("<h2>Bloqueos HTTP (403 WAF/baneo · 429 rate limit)</h2><div class='grid'><div>")
+    rows = []
+    for ip, n in acc["blk_ips"].most_common(top):
+        tags = (raw('<span class="tag bad">baneada</span>') if ip in banned_now else "")
+        rows.append((ip, n, acc["blk_429"][ip], ", ".join(sorted(acc["blk_ip_sites"][ip]))[:60],
+                     fmt_t(acc["blk_ip_last"].get(ip)), tags))
+    h.append("<h3>IPs más bloqueadas</h3>" + table(["IP", "Bloqueos", "de ellos 429", "Sitios", "Última", ""], rows, num_cols=(1, 2), bar_col=1, bar_cls="bad"))
+    h.append("</div><div>")
+    rows = [(host, url, n) for (host, url), n in acc["blk_urls"].most_common(top)]
+    h.append("<h3>URLs más bloqueadas (con query)</h3>" + table(["Sitio", "URL", "Bloqueos"], rows, num_cols=(2,), bar_col=2, bar_cls="bad"))
+    h.append("</div></div>")
+
+    # Tráfico general
+    h.append("<h2>Tráfico</h2><div class='grid'><div>")
+    rows = [(ip, n, raw('<span class="tag bad">baneada</span>') if ip in banned_now else "") for ip, n in acc["ips"].most_common(top)]
+    h.append("<h3>IPs de origen más recurrentes</h3>" + table(["IP", "Peticiones", ""], rows, num_cols=(1,), bar_col=1))
+    h.append("</div><div>")
+    rows = [(host, url, n) for (host, url), n in acc["urls"].most_common(top)]
+    h.append("<h3>URLs más visitadas (sin query)</h3>" + table(["Sitio", "Ruta", "Peticiones"], rows, num_cols=(2,), bar_col=2))
+    h.append("</div></div>")
+
+    # ModSecurity
+    h.append(f"<h2>ModSecurity</h2><p class='mut'>Audit log: {esc(audit_log)} · incluye detecciones en modo detect.</p><div class='grid'><div>")
+    rows = [(rid, aud["rule_msg"].get(rid, "")[:70], n, aud["rule_blk"][rid]) for rid, n in aud["rules"].most_common(top)]
+    h.append("<h3>Reglas que más disparan</h3>" + table(["Regla", "Mensaje", "Peticiones", "Bloqueadas"], rows, num_cols=(2, 3), bar_col=2, bar_cls="warn"))
+    h.append("</div><div>")
+    rows = [(ip, n, raw('<span class="tag bad">baneada</span>') if ip in banned_now else "") for ip, n in aud["ips"].most_common(top)]
+    h.append("<h3>IPs que más disparan reglas</h3>" + table(["IP", "Peticiones", ""], rows, num_cols=(1,), bar_col=1, bar_cls="warn"))
+    h.append("</div><div>")
+    rows = [(host, uri, n) for (host, uri), n in aud["uris"].most_common(top)]
+    h.append("<h3>URIs que más disparan reglas</h3>" + table(["Sitio", "URI", "Peticiones"], rows, num_cols=(2,), bar_col=2, bar_cls="warn"))
+    h.append("</div></div>")
+
+    # fail2ban
+    h.append("<h2>fail2ban</h2><div class='grid'><div>")
+    rows = sorted(((ip, j, fmt_t(t)) for ip, (j, t) in f2b["now"].items()), key=lambda r: r[2], reverse=True)
+    h.append(f"<h3>Baneadas ahora ({len(rows)})</h3>" + table(["IP", "Jail", "Desde"], rows[:200]))
+    h.append("</div><div>")
+    rows = [(ip, n, ", ".join(sorted(f2b["ip_jails"][ip])), fmt_t(f2b["ip_last"].get(ip))) for ip, n in f2b["ips"].most_common(top)]
+    h.append("<h3>IPs más baneadas (reincidentes)</h3>" + table(["IP", "Baneos", "Jails", "Último"], rows, num_cols=(1,), bar_col=1, bar_cls="bad"))
+    h.append("</div><div>")
+    rows = [(j, n) for j, n in f2b["jails"].most_common()]
+    h.append("<h3>Baneos por jail</h3>" + table(["Jail", "Baneos"], rows, num_cols=(1,), bar_col=1, bar_cls="bad"))
+    rows = [(fmt_t(t), j, a, ip) for t, j, a, ip in f2b["events"][:25]]
+    h.append("<h3>Últimos eventos</h3>" + table(["Fecha", "Jail", "Acción", "IP"], rows))
+    h.append("</div></div>")
+
+    # Por sitio
+    h.append("<h2>Por sitio</h2>")
+    for host, s in sorted(acc["sites"].items(), key=lambda kv: -kv[1]["total"]):
+        h.append(f"<details><summary>{esc(host)} <span class='mut'>· {s['total']:,} peticiones · {s['blk']:,} bloqueadas · "
+                 f"{aud['sites'][host]:,} con reglas ModSecurity</span></summary><div class='grid'><div>".replace(",", "."))
+        h.append("<h3>IPs más recurrentes</h3>" + table(["IP", "Peticiones"], s["ips"].most_common(10), num_cols=(1,), bar_col=1))
+        h.append("<h3>URLs más visitadas</h3>" + table(["Ruta", "Peticiones"], s["urls"].most_common(10), num_cols=(1,), bar_col=1))
+        h.append("</div><div>")
+        h.append("<h3>IPs más bloqueadas</h3>" + table(["IP", "Bloqueos"], s["blk_ips"].most_common(10), num_cols=(1,), bar_col=1, bar_cls="bad"))
+        h.append("<h3>URLs más bloqueadas</h3>" + table(["URL", "Bloqueos"], s["blk_urls"].most_common(10), num_cols=(1,), bar_col=1, bar_cls="bad"))
+        h.append("</div></div></details>")
+
+    h.append("</main><footer>waf-glgo · waf-report · los datos dependen de la retención de logs "
+             "(Nginx: 14 días por defecto; fail2ban: 4 semanas).</footer></body></html>")
+    return "\n".join(h)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Reporte HTML estático del WAF")
+    ap.add_argument("--out", default="/var/www/waf-reports/index.html")
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--links", default="", help="'Título=url;Título2=url2' para la barra de navegación")
+    a = ap.parse_args()
+    since = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=a.days - 1)
+    links = [tuple(x.split("=", 1)) for x in a.links.split(";") if "=" in x]
+    acc = read_access(since)
+    aud, audit_log = read_audit(since)
+    f2b = read_fail2ban(since)
+    out = build(acc, aud, f2b, audit_log, a.days, a.top, links)
+    os.makedirs(os.path.dirname(a.out), exist_ok=True)
+    tmp = a.out + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(out)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, a.out)
+    print(f"OK: {a.out} ({acc['total']} peticiones, {acc['s403']} 403, {aud['tx']} con reglas, {f2b['bans']} baneos)")
+
+
+if __name__ == "__main__":
+    main()
