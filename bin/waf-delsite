@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Borra o deshabilita un sitio creado con waf-newsite.
+# Uso: waf-delsite <dominio> [--disable] [--yes]
+#   (sin opciones)  borra el sitio; guarda una copia en /var/backups/waf-sites/
+#   --disable       solo lo deshabilita (queda en sites-available; reactivar con --enable)
+#   --enable        reactiva un sitio deshabilitado
+#   --yes           no pide confirmación
+# Los logs del sitio (/var/log/nginx/<dominio>.access.log) no se tocan.
+set -euo pipefail
+
+AVAIL=/etc/nginx/sites-available
+ENABLED=/etc/nginx/sites-enabled
+BK=/var/backups/waf-sites
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+[ "$EUID" -eq 0 ] || die "ejecuta como root"
+[ $# -ge 1 ] || { sed -n '2,8p' "$0"; exit 1; }
+
+DOMAIN="$1"; shift
+ACTION=delete; YES=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --disable) ACTION=disable; shift ;;
+    --enable) ACTION=enable; shift ;;
+    --yes|-y) YES=1; shift ;;
+    *) die "opción desconocida: $1" ;;
+  esac
+done
+[[ "$DOMAIN" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]] || die "dominio inválido: $DOMAIN"
+
+F="$AVAIL/$DOMAIN.conf"; L="$ENABLED/$DOMAIN.conf"
+[ -f "$F" ] || die "no existe $F (lista los sitios con: waf-sites)"
+
+apply() {  # $1 = mensaje para etckeeper; revierte con la función restore si nginx -t falla
+  if nginx -t 2>/tmp/waf-delsite.err; then
+    systemctl reload nginx
+    command -v etckeeper >/dev/null && etckeeper commit "$1" >/dev/null || true
+  else
+    restore; cat /tmp/waf-delsite.err >&2; die "nginx -t falló; cambios revertidos"
+  fi
+}
+
+confirm() {
+  [ "$YES" -eq 1 ] && return
+  local up; up="$(sed -nE 's/^\s*set \$waf_upstream (\S+);/\1/p' "$F" | head -1)"
+  read -rp "$1 $DOMAIN (upstream ${up:-?})? [s/N] " r
+  [[ "${r:-N}" =~ ^[Ss]$ ]] || { echo "Cancelado."; exit 0; }
+}
+
+case "$ACTION" in
+  enable)
+    [ -L "$L" ] && { echo "$DOMAIN ya está habilitado"; exit 0; }
+    ln -s "$F" "$L"
+    restore() { rm -f "$L"; }
+    apply "waf-delsite --enable $DOMAIN"
+    echo "OK: $DOMAIN habilitado" ;;
+  disable)
+    [ -L "$L" ] || { echo "$DOMAIN ya está deshabilitado"; exit 0; }
+    confirm "¿Deshabilitar"
+    rm -f "$L"
+    restore() { ln -s "$F" "$L"; }
+    apply "waf-delsite --disable $DOMAIN"
+    echo "OK: $DOMAIN deshabilitado (reactivar: waf-delsite $DOMAIN --enable)" ;;
+  delete)
+    confirm "¿Borrar"
+    install -d -m 700 "$BK"
+    COPY="$BK/$DOMAIN.conf.$(date +%Y%m%d-%H%M%S)"
+    cp -a "$F" "$COPY"
+    WAS_ENABLED=0; [ -L "$L" ] && WAS_ENABLED=1
+    rm -f "$L" "$F"
+    restore() { cp -a "$COPY" "$F"; [ "$WAS_ENABLED" -eq 1 ] && ln -sf "$F" "$L"; return 0; }
+    apply "waf-delsite $DOMAIN"
+    echo "OK: $DOMAIN borrado. Copia: $COPY"
+    echo "    Restaurar: cp $COPY $F && ln -s $F $L && nginx -t && systemctl reload nginx" ;;
+esac

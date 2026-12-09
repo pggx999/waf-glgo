@@ -30,6 +30,8 @@ El kit trae dos variantes con la misma base. Puedes levantar ambas en paralelo p
 | `tools-install.sh` | ✓ | ✓ | Instala o actualiza los comandos `waf-*` y la plantilla de sitios (después de `git pull`) |
 | `waf-test.sh` | ✓ | ✓ | Lanza payloads de ataque contra un sitio |
 | `waf-newsite` | ✓ | ✓ | Crea un sitio: `laravel`, `synology` o `generic`; upstream con o sin ruta |
+| `waf-sites` | ✓ | ✓ | Lista los sitios: estado, modo, perfil y upstream |
+| `waf-delsite` | ✓ | ✓ | Borra un sitio (con copia de respaldo), o lo deshabilita y rehabilita (`--disable` / `--enable`) |
 | `waf-mode` | ✓ | ✓ | Cambia un sitio entre `detect` y `block` |
 | `waf-top-rules` | ✓ | ✓ | Reglas que más disparan, por URI |
 | `waf-suggest` | ✓ | ✓ | Propone exclusiones (`modsecurity_rules` listas para pegar) a partir del audit log |
@@ -61,6 +63,15 @@ waf-newsite laravel  app.example.com   http://IP_APACHE:80 --session-cookie miap
 waf-newsite synology photos.example.com https://IP_SYNOLOGY:PUERTO_APP
 waf-newsite generic  zabbix.example.com http://IP_ZABBIX/zabbix               # / redirige a /zabbix/
 ./waf-test.sh app.example.com
+```
+
+### Administrar sitios
+
+```bash
+waf-sites                                   # lista
+waf-delsite zabbix.example.com --disable    # deshabilitar (sigue en sites-available)
+waf-delsite zabbix.example.com --enable     # rehabilitar
+waf-delsite zabbix.example.com              # borrar (pide confirmación; copia en /var/backups/waf-sites/)
 ```
 
 ### Actualizar el kit

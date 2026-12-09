@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Lista los sitios creados con waf-newsite: estado, modo, perfil y upstream.
+set -euo pipefail
+AVAIL=/etc/nginx/sites-available
+ENABLED=/etc/nginx/sites-enabled
+
+printf '%-32s %-9s %-7s %-9s %s\n' "DOMINIO" "ESTADO" "MODO" "PERFIL" "UPSTREAM"
+shopt -s nullglob
+for f in "$AVAIL"/*.conf; do
+  grep -q '^# Generado por waf-newsite' "$f" || continue
+  d="$(basename "$f" .conf)"
+  st="activo"; [ -L "$ENABLED/$d.conf" ] || st="inactivo"
+  mode="$(grep -oE 'waf-mode-(detect|block)' "$f" | head -1 | sed 's/waf-mode-//')"
+  prof="$(sed -nE 's/^# Generado por waf-newsite: perfil=(\S+).*/\1/p' "$f")"
+  up="$(sed -nE 's/^\s*set \$waf_upstream (\S+);/\1/p' "$f" | head -1)"
+  path="$(sed -nE 's#^\s*return 302 (/\S+)/;#\1#p; s#^\s*proxy_pass https?://[^/]+(/\S+)/;#\1#p' "$f" | head -1)"
+  printf '%-32s %-9s %-7s %-9s %s\n' "$d" "$st" "${mode:-?}" "${prof:-?}" "${up:-?}${path}"
+done
